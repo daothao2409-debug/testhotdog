@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""test_hotd0g.py v10 — call original cb directly + ObjC invoke"""
+"""test_hotd0g.py v11 — ptrauth sign invoke field, then ObjC invoke"""
 import ctypes, os, sys, faulthandler
 
-FH = os.path.expanduser("~/Documents/v10_fh.txt")
+FH = os.path.expanduser("~/Documents/v11_fh.txt")
 try: faulthandler.enable(file=open(FH, "w"))
 except: pass
 
-MARKER = os.path.expanduser("~/Documents/v10_marker.txt")
+MARKER = os.path.expanduser("~/Documents/v11_marker.txt")
 try: os.unlink(MARKER)
 except: pass
 
@@ -17,9 +17,10 @@ def log(m):
         with open(MARKER, "a") as f: f.write(m + "\n"); f.flush()
     except: pass
 
-log("v10 start")
+log("v11 start")
 
-ctypes.CDLL('/usr/lib/system/libsystem_blocks.dylib')
+try: ctypes.CDLL('/usr/lib/system/libsystem_blocks.dylib')
+except: pass
 
 objc = ctypes.CDLL('/usr/lib/libobjc.A.dylib')
 objc.objc_getClass.restype = ctypes.c_void_p
@@ -44,18 +45,31 @@ libc = ctypes.CDLL('libSystem.dylib')
 libc.malloc.restype = ctypes.c_void_p
 libc.malloc.argtypes = [ctypes.c_size_t]
 
+# Try ptrauth_sign_unauthenticated
+HAS_PTRAUTH = False
+try:
+    libc.ptrauth_sign_unauthenticated.restype = ctypes.c_uint64
+    libc.ptrauth_sign_unauthenticated.argtypes = [ctypes.c_uint64, ctypes.c_int, ctypes.c_uint64]
+    HAS_PTRAUTH = True
+    log("ptrauth_sign_unauthenticated: available")
+except:
+    log("ptrauth_sign_unauthenticated: NOT available")
+
 gb = to_int(objc.objc_getClass(b'__NSGlobalBlock__'))
 log("gb_cls: 0x%x" % gb)
 
-# Build block
 CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p)
 fired = []
 def on_enum(blk, obj, idx, stop_ptr):
     fired.append(idx)
     log("  CB fired idx=%d obj=0x%x" % (idx, to_int(obj)))
+    if stop_ptr:
+        try: ctypes.c_bool.from_address(stop_ptr).value = True
+        except: pass
 
-cb = CB(on_enum)                                # original CFUNCTYPE object
+cb = CB(on_enum)
 cb_addr = to_int(ctypes.cast(cb, ctypes.c_void_p))
+log("cb_addr: 0x%x" % cb_addr)
 
 desc = libc.malloc(16)
 desc_addr = to_int(desc)
@@ -69,20 +83,31 @@ ctypes.c_uint32.from_address(blk_addr + 8).value = (1 << 28)
 ctypes.c_uint32.from_address(blk_addr + 12).value = 0
 ctypes.c_uint64.from_address(blk_addr + 16).value = cb_addr
 ctypes.c_uint64.from_address(blk_addr + 24).value = desc_addr
-log("blk: 0x%x invoke=0x%x" % (blk_addr, cb_addr))
+log("blk: 0x%x invoke_raw=0x%x desc=0x%x" % (blk_addr, cb_addr, desc_addr))
 
-# STAGE A: call ORIGINAL cb object directly (no recreated CFUNCTYPE)
+# Sign invoke with block key, modifier = blk+16 (invoke field address)
+if HAS_PTRAUTH:
+    log("")
+    log("STAGE 0: ptrauth sign invoke (key=0, modifier=blk+16)")
+    try:
+        signed = libc.ptrauth_sign_unauthenticated(cb_addr, 0, blk_addr + 16)
+        log("  signed: 0x%x" % signed)
+        ctypes.c_uint64.from_address(blk_addr + 16).value = signed
+        log("  blk->invoke updated with signed value")
+    except Exception as e:
+        log("  EXC: %r" % (e,))
+
 log("")
-log("STAGE A: call original cb object directly")
+log("STAGE 1: [blk class] — verify isa still correct")
 try:
-    cb(blk_addr, 0x11111111, 42, 0)
-    log("  fired=%d (expect 1)" % len(fired))
+    cls = send(ctypes.c_void_p, [], blk_addr, 'class')
+    cls_int = to_int(cls)
+    log("  [blk class] = 0x%x (expect 0x%x) match=%s" % (cls_int, gb, cls_int == gb))
 except Exception as e:
     log("  EXC: %r" % (e,))
 
-# STAGE B: ObjC invoke via enumerateObjectsUsingBlock:
 log("")
-log("STAGE B: enumerateObjectsUsingBlock (ObjC invoke)")
+log("STAGE 2: enumerateObjectsUsingBlock (ObjC invoke)")
 try:
     NSMutableArray = objc.objc_getClass(b'NSMutableArray')
     NSNumber = objc.objc_getClass(b'NSNumber')
@@ -95,9 +120,11 @@ try:
     send(None, [ctypes.c_void_p], ma, 'enumerateObjectsUsingBlock:', blk_addr)
     log("  fired=%d (expect 3)" % len(fired))
     if len(fired) > 0:
-        log("  ✓✓✓ FULL BLOCK WORKS — ready for XPC")
+        log("  ✓✓✓ BLOCK INVOKE WORKS — ready for XPC resolveBookmarkData")
+    else:
+        log("  ✗ fired=0 — block not invoked (PAC modifier mismatch?)")
 except Exception as e:
     log("  EXC: %r" % (e,))
 
 log("")
-log("v10 done")
+log("v11 done")
