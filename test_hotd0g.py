@@ -1,13 +1,12 @@
-cat > ~/Documents/v9.py << 'PYEOF'
 #!/usr/bin/env python3
+"""test_hotd0g.py v10 — call original cb directly + ObjC invoke"""
 import ctypes, os, sys, faulthandler
 
-FH = os.path.expanduser("~/Documents/v9_fh.txt")
-try:
-    faulthandler.enable(file=open(FH, "w"))
+FH = os.path.expanduser("~/Documents/v10_fh.txt")
+try: faulthandler.enable(file=open(FH, "w"))
 except: pass
 
-MARKER = os.path.expanduser("~/Documents/v9_marker.txt")
+MARKER = os.path.expanduser("~/Documents/v10_marker.txt")
 try: os.unlink(MARKER)
 except: pass
 
@@ -18,7 +17,7 @@ def log(m):
         with open(MARKER, "a") as f: f.write(m + "\n"); f.flush()
     except: pass
 
-log("v9 start")
+log("v10 start")
 
 ctypes.CDLL('/usr/lib/system/libsystem_blocks.dylib')
 
@@ -47,51 +46,58 @@ libc.malloc.argtypes = [ctypes.c_size_t]
 
 gb = to_int(objc.objc_getClass(b'__NSGlobalBlock__'))
 log("gb_cls: 0x%x" % gb)
-if not gb:
-    log("no gb class"); sys.exit(1)
 
-# Build a "real" callback — required by block layout, but we won't call it
+# Build block
 CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p)
-def noop(*a): pass
-cb = CB(noop)
+fired = []
+def on_enum(blk, obj, idx, stop_ptr):
+    fired.append(idx)
+    log("  CB fired idx=%d obj=0x%x" % (idx, to_int(obj)))
+
+cb = CB(on_enum)                                # original CFUNCTYPE object
 cb_addr = to_int(ctypes.cast(cb, ctypes.c_void_p))
 
-# Descriptor: reserved + size
 desc = libc.malloc(16)
 desc_addr = to_int(desc)
-if not desc_addr:
-    log("malloc desc fail"); sys.exit(1)
 ctypes.c_uint64.from_address(desc_addr).value = 0
 ctypes.c_uint64.from_address(desc_addr + 8).value = 32
 
-# Block 32 bytes
 blk = libc.malloc(32)
 blk_addr = to_int(blk)
-if not blk_addr:
-    log("malloc blk fail"); sys.exit(1)
 ctypes.c_uint64.from_address(blk_addr + 0).value = gb
-ctypes.c_uint32.from_address(blk_addr + 8).value = (1 << 28)  # BLOCK_IS_GLOBAL
+ctypes.c_uint32.from_address(blk_addr + 8).value = (1 << 28)
 ctypes.c_uint32.from_address(blk_addr + 12).value = 0
 ctypes.c_uint64.from_address(blk_addr + 16).value = cb_addr
 ctypes.c_uint64.from_address(blk_addr + 24).value = desc_addr
-log("block built isa=0x%x invoke=0x%x desc=0x%x" % (gb, cb_addr, desc_addr))
+log("blk: 0x%x invoke=0x%x" % (blk_addr, cb_addr))
 
-# --- Isolate: try ONLY reading isa via python (no objc_msgSend) ---
+# STAGE A: call ORIGINAL cb object directly (no recreated CFUNCTYPE)
 log("")
-log("stage A: read isa directly via python (no ObjC)")
-isa_read = ctypes.c_uint64.from_address(blk_addr).value
-log("  isa read=0x%x match=%s" % (isa_read, isa_read == gb))
-
-# --- Stage B: send class via objc_msgSend (this is the risky one) ---
-log("")
-log("stage B: [blk class] via objc_msgSend")
+log("STAGE A: call original cb object directly")
 try:
-    cls = send(ctypes.c_void_p, [], blk_addr, 'class')
-    cls_int = to_int(cls)
-    log("  [blk class] = 0x%x (expect 0x%x) match=%s" % (cls_int, gb, cls_int == gb))
+    cb(blk_addr, 0x11111111, 42, 0)
+    log("  fired=%d (expect 1)" % len(fired))
 except Exception as e:
     log("  EXC: %r" % (e,))
 
-log("v9 done")
-PYEOF
-python3 -u ~/Documents/v9.py
+# STAGE B: ObjC invoke via enumerateObjectsUsingBlock:
+log("")
+log("STAGE B: enumerateObjectsUsingBlock (ObjC invoke)")
+try:
+    NSMutableArray = objc.objc_getClass(b'NSMutableArray')
+    NSNumber = objc.objc_getClass(b'NSNumber')
+    ma = send(ctypes.c_void_p, [], NSMutableArray, 'array')
+    for i in [100, 200, 300]:
+        n = send(ctypes.c_void_p, [ctypes.c_int64], NSNumber, 'numberWithInt:', i)
+        send(None, [ctypes.c_void_p], ma, 'addObject:', n)
+
+    fired.clear()
+    send(None, [ctypes.c_void_p], ma, 'enumerateObjectsUsingBlock:', blk_addr)
+    log("  fired=%d (expect 3)" % len(fired))
+    if len(fired) > 0:
+        log("  ✓✓✓ FULL BLOCK WORKS — ready for XPC")
+except Exception as e:
+    log("  EXC: %r" % (e,))
+
+log("")
+log("v10 done")
