@@ -1,12 +1,22 @@
 #!/usr/bin/env python3
-"""test_hotd0g.py v4 — block isa + construction (RTLD_DEFAULT fixed)"""
-import ctypes
+"""test_hotd0g.py v5 — SAFE block test, no invoke via ObjC"""
+import ctypes, faulthandler, os, sys
+
+# faulthandler -> file so crash info survives
+try:
+    fh_path = os.path.expanduser("~/Documents/fh.log")
+    faulthandler.enable(file=open(fh_path, "w"))
+    print("faulthandler -> %s" % fh_path, flush=True)
+except Exception as e:
+    print("faulthandler fail: %r" % (e,), flush=True)
 
 objc = ctypes.CDLL('/usr/lib/libobjc.A.dylib')
 objc.objc_getClass.restype = ctypes.c_void_p
 objc.objc_getClass.argtypes = [ctypes.c_char_p]
 objc.sel_registerName.restype = ctypes.c_void_p
 objc.sel_registerName.argtypes = [ctypes.c_char_p]
+objc.class_getName.restype = ctypes.c_char_p
+objc.class_getName.argtypes = [ctypes.c_void_p]
 
 MSG = ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value
 
@@ -22,81 +32,88 @@ libc.dlsym.restype = ctypes.c_void_p
 libc.dlsym.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
 libc.malloc.restype = ctypes.c_void_p
 libc.malloc.argtypes = [ctypes.c_size_t]
-libc.free.argtypes = [ctypes.c_void_p]
 
 dyld = ctypes.CDLL('/usr/lib/system/libdyld.dylib')
 dyld.dlopen.restype = ctypes.c_void_p
 dyld.dlopen.argtypes = [ctypes.c_char_p, ctypes.c_int]
 
-print("=" * 60, flush=True)
-print("TEST 3 v2 — block isa discovery + construction", flush=True)
-print("=" * 60, flush=True)
 
-print("\n[A] Load blocks library", flush=True)
-h1 = dyld.dlopen(b'/usr/lib/system/libsystem_blocks.dylib', 2)
-print("  dlopen libsystem_blocks: 0x%x" % (h1 or 0), flush=True)
-h2 = dyld.dlopen(b'/usr/lib/libsystem_blocks.dylib', 2)
-print("  dlopen alt: 0x%x" % (h2 or 0), flush=True)
-blocks_h = h1 or h2
+def safe_ptr(p):
+    """print c_void_p or int safely"""
+    if p is None:
+        return 0
+    try:
+        return int(p)
+    except Exception:
+        return 0
 
-RTLD_DEFAULT = ctypes.c_void_p(0xFFFFFFFFFFFFFFFE)
-print("\n[B] RTLD_DEFAULT = 0x%x" % (RTLD_DEFAULT.value or 0), flush=True)
 
-print("\n[C] dlsym discovery", flush=True)
-NAMES = [
-    b'_NSConcreteGlobalBlock',
-    b'__NSConcreteGlobalBlock',
-    b'NSConcreteGlobalBlock',
-    b'_NSConcreteStackBlock',
-    b'__NSConcreteStackBlock',
-    b'_NSConcreteMallocBlock',
-    b'__NSConcreteMallocBlock',
-]
+print("\n=== STAGE 0: dlopen blocks lib ===", flush=True)
+h = 0
+try:
+    h = dyld.dlopen(b'/usr/lib/system/libsystem_blocks.dylib', 2)
+    print("  libsystem_blocks -> 0x%x" % safe_ptr(h), flush=True)
+except Exception as e:
+    print("  EXCEPTION: %r" % (e,), flush=True)
 
-global_isa = None
-for name in NAMES:
-    s_def = libc.dlsym(RTLD_DEFAULT, name)
-    s_h = libc.dlsym(blocks_h, name) if blocks_h else 0
-    print("  %-30s RTLD=0x%-14x handle=0x%-14x" % (
-        name.decode(), s_def or 0, s_h or 0), flush=True)
-    if b'Global' in name and (s_def or s_h) and global_isa is None:
-        global_isa = s_def or s_h
-        print("    ^ using as global_isa: 0x%x" % global_isa, flush=True)
+print("\n=== STAGE 1: isa discovery via dlsym ===", flush=True)
+global_isa = 0
+if h:
+    for name in [b'_NSConcreteGlobalBlock', b'__NSConcreteGlobalBlock']:
+        print("  dlsym(%s)..." % name.decode(), flush=True)
+        try:
+            s = libc.dlsym(h, name)
+            print("    -> 0x%x" % safe_ptr(s), flush=True)
+            if s and not global_isa:
+                global_isa = safe_ptr(s)
+                print("    ^ USING as isa", flush=True)
+                break
+        except Exception as e:
+            print("    EXCEPTION: %r" % (e,), flush=True)
 
-print("\n[D] objc_getClass fallback", flush=True)
-for cname in [b'__NSGlobalBlock__', b'__NSGlobalBlock',
-              b'_NSConcreteGlobalBlock', b'NSBlock']:
-    cls = objc.objc_getClass(cname)
-    print("  %-30s -> 0x%x" % (cname.decode(), cls or 0), flush=True)
-    if cls and global_isa is None:
-        global_isa = cls
-        print("    ^ using as global_isa: 0x%x" % global_isa, flush=True)
+print("\n=== STAGE 2: isa discovery via objc_getClass ===", flush=True)
+if not global_isa:
+    for cname in [b'__NSGlobalBlock__', b'__NSGlobalBlock',
+                  b'NSGlobalBlock', b'NSBlock',
+                  b'_NSConcreteGlobalBlock']:
+        print("  objc_getClass(%s)..." % cname.decode(), flush=True)
+        try:
+            cls = objc.objc_getClass(cname)
+            print("    -> 0x%x" % safe_ptr(cls), flush=True)
+            if cls and not global_isa:
+                global_isa = safe_ptr(cls)
+                print("    ^ USING as isa", flush=True)
+                try:
+                    nm = objc.class_getName(cls)
+                    print("    class_getName: %r" % (nm,), flush=True)
+                except Exception as e:
+                    print("    class_getName fail: %r" % (e,), flush=True)
+                break
+        except Exception as e:
+            print("    EXCEPTION: %r" % (e,), flush=True)
 
 if not global_isa:
-    print("\n✗ FATAL: no global block isa found", flush=True)
-    raise SystemExit(1)
+    print("\n✗ FATAL: no isa found, exiting cleanly", flush=True)
+    print("  faulthandler log: %s" % fh_path, flush=True)
+    sys.exit(1)
 
-print("\n[E] Build block with isa=0x%x" % global_isa, flush=True)
+print("\n=== STAGE 3: build block, isa=0x%x ===" % global_isa, flush=True)
 
 CB_TYPE = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p,
                             ctypes.c_uint64, ctypes.c_void_p)
 fired = [0]
 def on_enum(blk, obj, idx, stop_ptr):
     fired[0] += 1
-    print("  BLOCK FIRED idx=%d obj=0x%x" % (idx, obj or 0), flush=True)
-    if idx >= 2 and stop_ptr:
-        try:
-            ctypes.c_bool.from_address(stop_ptr).value = True
-        except Exception:
-            pass
+    print("  CB FIRED #%d  idx=%d  obj=0x%x" % (fired[0], idx, safe_ptr(obj)), flush=True)
 
 cb = CB_TYPE(on_enum)
 cb_addr = ctypes.cast(cb, ctypes.c_void_p).value
-print("  cb_addr: 0x%x" % cb_addr, flush=True)
+print("  cb_addr: 0x%x" % safe_ptr(cb_addr), flush=True)
 
 desc_mem = libc.malloc(16)
 ctypes.memset(desc_mem, 0, 16)
 ctypes.c_uint64.from_address(desc_mem + 8).value = 32
+print("  desc_mem: 0x%x" % safe_ptr(desc_mem), flush=True)
 
 blk_mem = libc.malloc(32)
 ctypes.memset(blk_mem, 0, 32)
@@ -105,22 +122,55 @@ ctypes.c_uint32.from_address(blk_mem + 8).value = (1 << 28)  # BLOCK_IS_GLOBAL
 ctypes.c_uint32.from_address(blk_mem + 12).value = 0
 ctypes.c_uint64.from_address(blk_mem + 16).value = cb_addr
 ctypes.c_uint64.from_address(blk_mem + 24).value = desc_mem
-print("  block: 0x%x" % blk_mem, flush=True)
+print("  blk_mem: 0x%x" % safe_ptr(blk_mem), flush=True)
+print("  block built (isa=0x%x invoke=0x%x desc=0x%x)" % (
+    global_isa, safe_ptr(cb_addr), safe_ptr(desc_mem)), flush=True)
 
-print("\n[F] enumerateObjectsUsingBlock:", flush=True)
-NSMutableArray = objc.objc_getClass(b'NSMutableArray')
-NSNumber = objc.objc_getClass(b'NSNumber')
-ma = call(ctypes.c_void_p, [], NSMutableArray, 'array')
-for i in [100, 200, 300]:
-    n = call(ctypes.c_void_p, [ctypes.c_int64], NSNumber, 'numberWithInt:', i)
-    call(None, [ctypes.c_void_p], ma, 'addObject:', n)
+print("\n=== STAGE 4: direct invoke (bypass ObjC, test callback ABI) ===", flush=True)
+print("  calling cb via invoke_fn...", flush=True)
+try:
+    invoke_fn = CB_TYPE(safe_ptr(cb_addr))
+    invoke_fn(blk_mem, 0x12345678, 42, 0)
+    print("  fired=%d (expect 1)" % fired[0], flush=True)
+except Exception as e:
+    print("  EXCEPTION: %r" % (e,), flush=True)
 
-call(None, [ctypes.c_void_p], ma, 'enumerateObjectsUsingBlock:', blk_mem)
-print("callback fired %d times" % fired[0], flush=True)
+print("\n=== STAGE 5: SAFE — [blk class] ===", flush=True)
+try:
+    cls = call(ctypes.c_void_p, [], blk_mem, 'class')
+    print("  class: 0x%x" % safe_ptr(cls), flush=True)
+    if cls:
+        try:
+            nm = objc.class_getName(cls)
+            print("  class_getName: %r" % (nm,), flush=True)
+        except Exception as e:
+            print("  class_getName fail: %r" % (e,), flush=True)
+except Exception as e:
+    print("  EXCEPTION: %r" % (e,), flush=True)
 
-if fired[0] > 0:
-    print("\n★ TEST 3 PASS — block construction works", flush=True)
-else:
-    print("\n✗ TEST 3 FAIL — block didn't fire", flush=True)
+print("\n=== STAGE 6: SAFE — [blk retainCount] ===", flush=True)
+try:
+    rc = call(ctypes.c_uint64, [], blk_mem, 'retainCount')
+    print("  retainCount: %d" % rc, flush=True)
+except Exception as e:
+    print("  EXCEPTION: %r" % (e,), flush=True)
 
-print("\n=== DONE ===", flush=True)
+print("\n=== STAGE 7: SAFE — [blk description] ===", flush=True)
+try:
+    desc = call(ctypes.c_void_p, [], blk_mem, 'description')
+    print("  description: 0x%x" % safe_ptr(desc), flush=True)
+    if desc:
+        try:
+            u8 = call(ctypes.c_char_p, [], desc, 'UTF8String')
+            print("  desc string: %r" % (u8,), flush=True)
+        except Exception as e:
+            print("  UTF8String fail: %r" % (e,), flush=True)
+except Exception as e:
+    print("  EXCEPTION: %r" % (e,), flush=True)
+
+print("\n=== STAGE 8: SKIPPED — enumerateObjectsUsingBlock (risky) ===", flush=True)
+print("  run v6 for this test after stages 0-7 confirmed OK", flush=True)
+
+print("\n=== v5 DONE ===", flush=True)
+print("  faulthandler log: %s" % fh_path, flush=True)
+print("  if crashed: cat %s" % fh_path, flush=True)
