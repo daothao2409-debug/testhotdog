@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""test_hotd0g.py v12 — _Block_copy re-signs invoke (PAC fix)"""
+"""test_hotd0g.py v13 — CFUNCTYPE callability isolation"""
 import ctypes, os, sys, faulthandler
 
-FH = os.path.expanduser("~/Documents/v12_fh.txt")
+FH = os.path.expanduser("~/Documents/v13_fh.txt")
 try: faulthandler.enable(file=open(FH, "w"))
 except: pass
 
-MARKER = os.path.expanduser("~/Documents/v12_marker.txt")
+MARKER = os.path.expanduser("~/Documents/v13_marker.txt")
 try: os.unlink(MARKER)
 except: pass
 
@@ -17,14 +17,22 @@ def log(m):
         with open(MARKER, "a") as f: f.write(m + "\n"); f.flush()
     except: pass
 
-log("v12 start")
+log("v13 start")
 
-libblocks = ctypes.CDLL('/usr/lib/system/libsystem_blocks.dylib')
 objc = ctypes.CDLL('/usr/lib/libobjc.A.dylib')
 objc.objc_getClass.restype = ctypes.c_void_p
 objc.objc_getClass.argtypes = [ctypes.c_char_p]
 objc.sel_registerName.restype = ctypes.c_void_p
 objc.sel_registerName.argtypes = [ctypes.c_char_p]
+objc.objc_allocateClassPair.restype = ctypes.c_void_p
+objc.objc_allocateClassPair.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+objc.objc_registerClassPair.restype = None
+objc.objc_registerClassPair.argtypes = [ctypes.c_void_p]
+objc.class_addMethod.restype = ctypes.c_bool
+objc.class_addMethod.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p]
+objc.class_getMethodImplementation.restype = ctypes.c_void_p
+objc.class_getMethodImplementation.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+
 MSG = ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value
 
 def to_int(p):
@@ -39,109 +47,75 @@ def send(ret, argtypes, obj, selname, *args):
     fn = ctypes.CFUNCTYPE(ret, ctypes.c_void_p, ctypes.c_void_p, *argtypes)(MSG)
     return fn(obj, objc.sel_registerName(selname.encode()), *args)
 
-libc = ctypes.CDLL('libSystem.dylib')
-libc.malloc.restype = ctypes.c_void_p
-libc.malloc.argtypes = [ctypes.c_size_t]
+# STAGE 1: basic CFUNCTYPE call
+log("")
+log("STAGE 1: basic CFUNCTYPE callback")
+def cb1(a, b, c, d):
+    log("  cb1 called: %s %s %s %s" % (a, b, c, d))
 
+CB_T = ctypes.CFUNCTYPE(None, c_void_p, c_void_p, c_uint64, c_void_p)
 try:
-    Block_copy = libblocks._Block_copy
-    Block_copy.restype = ctypes.c_void_p
-    Block_copy.argtypes = [ctypes.c_void_p]
-    log("_Block_copy available")
-except AttributeError:
-    log("FATAL: _Block_copy not available")
+    cb1_obj = CB_T(cb1)
+    log("  cb1_obj addr: 0x%x" % to_int(ctypes.cast(cb1_obj, ctypes.c_void_p)))
+    cb1_obj(1, 2, 3, 4)
+    log("  PASS basic CFUNCTYPE")
+except Exception as e:
+    log("  EXC: %r" % (e,))
+    log("  FAIL FATAL: CFUNCTYPE broken")
     sys.exit(1)
 
-sb = to_int(objc.objc_getClass(b'__NSStackBlock__'))
-mb = to_int(objc.objc_getClass(b'__NSMallocBlock__'))
-log("stack_block=0x%x malloc_block=0x%x" % (sb, mb))
-
-CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p)
-fired = []
-def on_enum(blk, obj, idx, stop_ptr):
-    fired.append(idx)
-    log("  CB fired idx=%d" % idx)
-    if stop_ptr:
-        try: ctypes.c_bool.from_address(stop_ptr).value = True
-        except: pass
-
-cb = CB(on_enum)
-cb_addr = to_int(ctypes.cast(cb, ctypes.c_void_p))
-log("cb_addr: 0x%x" % cb_addr)
-
-desc = libc.malloc(16)
-desc_addr = to_int(desc)
-ctypes.c_uint64.from_address(desc_addr).value = 0
-ctypes.c_uint64.from_address(desc_addr + 8).value = 32
-log("desc: 0x%x (reserved=0 size=32)" % desc_addr)
-
-# Raw block — flags=0 forces _Block_copy to actually copy (not early-return)
-blk = libc.malloc(32)
-blk_addr = to_int(blk)
-ctypes.c_uint64.from_address(blk_addr).value = sb  # __NSStackBlock__ class
-ctypes.c_uint32.from_address(blk_addr + 8).value = 0  # flags: NOT global, NOT needs_free
-ctypes.c_uint32.from_address(blk_addr + 12).value = 0
-ctypes.c_uint64.from_address(blk_addr + 16).value = cb_addr  # UNSIGNED
-ctypes.c_uint64.from_address(blk_addr + 24).value = desc_addr
-log("raw blk: 0x%x (isa=stack_block flags=0 invoke=unsigned)" % blk_addr)
-
+# STAGE 2: recreated CFUNCTYPE from int
 log("")
-log("STAGE 1: _Block_copy(raw) → re-signed heap block")
+log("STAGE 2: recreated CFUNCTYPE from int")
+cb1_addr = to_int(ctypes.cast(cb1_obj, ctypes.c_void_p))
 try:
-    signed_blk = to_int(Block_copy(blk_addr))
-    log("  signed_blk: 0x%x" % signed_blk)
-    if not signed_blk:
-        log("  FAIL: NULL")
-        sys.exit(1)
-    if signed_blk == blk_addr:
-        log("  WARN: returned same pointer (no copy happened)")
-    else:
-        log("  heap copy created at 0x%x" % signed_blk)
-    isa = ctypes.c_uint64.from_address(signed_blk).value
-    log("  signed_blk->isa = 0x%x" % isa)
-    if isa == mb:
-        log("  ✓ isa=__NSMallocBlock__ — copy + re-sign complete")
-    elif isa == sb:
-        log("  isa=__NSStackBlock__ — no copy?")
-    else:
-        log("  isa unknown (malloc_block=0x%x stack_block=0x%x)" % (mb, sb))
-    invoke_raw = ctypes.c_uint64.from_address(signed_blk + 16).value
-    log("  signed_blk->invoke = 0x%x (raw cb_addr=0x%x)" % (invoke_raw, cb_addr))
-    if invoke_raw != cb_addr:
-        log("  ✓ invoke CHANGED — PAC-signed by _Block_copy")
-    else:
-        log("  invoke unchanged — maybe not arm64e PAC sign")
+    cb1_re = CB_T(cb1_addr)
+    cb1_re(1, 2, 3, 4)
+    log("  PASS recreated CFUNCTYPE")
 except Exception as e:
     log("  EXC: %r" % (e,))
-    sys.exit(1)
+    log("  FAIL recreated CFUNCTYPE — libffi raw addr broken")
 
+# STAGE 3: class_addMethod + objc_msgSend
 log("")
-log("STAGE 2: [signed_blk class] — verify ObjC sees valid block")
+log("STAGE 3: CFUNCTYPE as ObjC IMP via class_addMethod")
+
+CB_SIG = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+def fake_imp(self, sel):
+    log("  FAKE IMP CALLED")
+    return 0
+
+cb_imp = CB_SIG(fake_imp)
+cb_imp_addr = to_int(ctypes.cast(cb_imp, ctypes.c_void_p))
+log("  cb_imp_addr: 0x%x" % cb_imp_addr)
+
+nsobject = to_int(objc.objc_getClass(b'NSObject'))
+new_cls = to_int(objc.objc_allocateClassPair(nsobject, b'TestPA', 0))
+log("  new_cls: 0x%x" % new_cls)
+
+test_sel = objc.sel_registerName(b'testMethodPA')
+added = objc.class_addMethod(new_cls, test_sel, cb_imp_addr, b'@@:')
+log("  class_addMethod: %s" % added)
+
+objc.objc_registerClassPair(new_cls)
+
+signed_imp = to_int(objc.class_getMethodImplementation(new_cls, test_sel))
+log("  IMP from runtime: 0x%x" % signed_imp)
+log("  raw CFUNCTYPE:    0x%x" % cb_imp_addr)
+if signed_imp != cb_imp_addr:
+    log("  IMP SIGNED, diff=0x%x" % (signed_imp ^ cb_imp_addr))
+    log("  PAC bits upper 16: 0x%x" % ((signed_imp >> 48) & 0xffff))
+
 try:
-    cls = send(ctypes.c_void_p, [], signed_blk, 'class')
-    log("  class = 0x%x (expect __NSMallocBlock__ = 0x%x)" % (to_int(cls), mb))
+    obj = send(ctypes.c_void_p, [], new_cls, 'alloc')
+    obj2 = send(ctypes.c_void_p, [], to_int(obj), 'init')
+    log("  calling testMethodPA via objc_msgSend...")
+    result = send(ctypes.c_void_p, [], to_int(obj2), 'testMethodPA')
+    log("  result: 0x%x" % to_int(result))
+    log("  PASS objc_msgSend called CFUNCTYPE IMP")
 except Exception as e:
     log("  EXC: %r" % (e,))
+    log("  FAIL objc_msgSend->CFUNCTYPE crashed")
 
 log("")
-log("STAGE 3: enumerateObjectsUsingBlock with signed_blk")
-try:
-    NSMutableArray = objc.objc_getClass(b'NSMutableArray')
-    NSNumber = objc.objc_getClass(b'NSNumber')
-    ma = send(ctypes.c_void_p, [], NSMutableArray, 'array')
-    for i in [100, 200, 300]:
-        n = send(ctypes.c_void_p, [ctypes.c_int64], NSNumber, 'numberWithInt:', i)
-        send(None, [ctypes.c_void_p], ma, 'addObject:', n)
-
-    fired.clear()
-    send(None, [ctypes.c_void_p], ma, 'enumerateObjectsUsingBlock:', signed_blk)
-    log("  fired=%d (expect 3)" % len(fired))
-    if len(fired) > 0:
-        log("  ★★★ BLOCK WORKS via _Block_copy")
-    else:
-        log("  fired=0 — block object created but not invoked?")
-except Exception as e:
-    log("  EXC: %r" % (e,))
-
-log("")
-log("v12 done")
+log("v13 done")
