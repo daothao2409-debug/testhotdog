@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""test_hotd0g.py v13 — CFUNCTYPE callability isolation"""
+"""test_hotd0g.py v13.1 — CFUNCTYPE callability isolation"""
 import ctypes, os, sys, faulthandler
 
 FH = os.path.expanduser("~/Documents/v13_fh.txt")
@@ -17,7 +17,7 @@ def log(m):
         with open(MARKER, "a") as f: f.write(m + "\n"); f.flush()
     except: pass
 
-log("v13 start")
+log("v13.1 start")
 
 objc = ctypes.CDLL('/usr/lib/libobjc.A.dylib')
 objc.objc_getClass.restype = ctypes.c_void_p
@@ -53,7 +53,8 @@ log("STAGE 1: basic CFUNCTYPE callback")
 def cb1(a, b, c, d):
     log("  cb1 called: %s %s %s %s" % (a, b, c, d))
 
-CB_T = ctypes.CFUNCTYPE(None, c_void_p, c_void_p, c_uint64, c_void_p)
+CB_T = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_uint64, ctypes.c_void_p)
 try:
     cb1_obj = CB_T(cb1)
     log("  cb1_obj addr: 0x%x" % to_int(ctypes.cast(cb1_obj, ctypes.c_void_p)))
@@ -74,7 +75,7 @@ try:
     log("  PASS recreated CFUNCTYPE")
 except Exception as e:
     log("  EXC: %r" % (e,))
-    log("  FAIL recreated CFUNCTYPE — libffi raw addr broken")
+    log("  FAIL recreated CFUNCTYPE")
 
 # STAGE 3: class_addMethod + objc_msgSend
 log("")
@@ -103,19 +104,19 @@ signed_imp = to_int(objc.class_getMethodImplementation(new_cls, test_sel))
 log("  IMP from runtime: 0x%x" % signed_imp)
 log("  raw CFUNCTYPE:    0x%x" % cb_imp_addr)
 if signed_imp != cb_imp_addr:
-    log("  IMP SIGNED, diff=0x%x" % (signed_imp ^ cb_imp_addr))
-    log("  PAC bits upper 16: 0x%x" % ((signed_imp >> 48) & 0xffff))
+    log("  IMP SIGNED (diff=0x%x, top16=0x%x)" % (
+        signed_imp ^ cb_imp_addr, (signed_imp >> 48) & 0xffff))
 
 try:
     obj = send(ctypes.c_void_p, [], new_cls, 'alloc')
-    obj2 = send(ctypes.c_void_p, [], to_int(obj), 'init')
+    log("  obj: 0x%x" % to_int(obj))
     log("  calling testMethodPA via objc_msgSend...")
-    result = send(ctypes.c_void_p, [], to_int(obj2), 'testMethodPA')
+    result = send(ctypes.c_void_p, [], to_int(obj), 'testMethodPA')
     log("  result: 0x%x" % to_int(result))
-    log("  PASS objc_msgSend called CFUNCTYPE IMP")
+    log("  ★★ PASS objc_msgSend called CFUNCTYPE IMP")
 except Exception as e:
     log("  EXC: %r" % (e,))
-    log("  FAIL objc_msgSend->CFUNCTYPE crashed")
+    log("  ★ FAIL objc_msgSend->CFUNCTYPE crashed")
 
 log("")
-log("v13 done")
+log("v13.1 done")
